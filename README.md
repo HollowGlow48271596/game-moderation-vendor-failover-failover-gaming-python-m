@@ -1,6 +1,6 @@
 # Route game moderation across model vendors
 
-We decided to pull vendor selection out of the game backend because I don't trust scattered credential maps; Infrai holds the routing preference and the official OpenAI Python client still makes a single `chat.completions` call with `model="auto"`, which is less moving parts to audit. The identical `INFRAI_API_KEY` and that OpenAI-compatible `base_url` handle both the inference request and the routing control, meaning an operator can swap eligible vendors without the moderation code growing another conditional branch that someone will forget to test.
+The decision is to remove vendor selection from the game backend: Infrai stores the routing preference, while the official OpenAI Python client keeps one `chat.completions` call with `model="auto"`. The same `INFRAI_API_KEY` and the same OpenAI-compatible `base_url` cover both the model request and the account routing control, so an operator changes eligible vendors without adding a branch to asset moderation.
 
 ## Run the cutover example
 
@@ -12,7 +12,7 @@ export INFRAI_API_KEY="your-key"
 python run_cutover.py
 ```
 
-In practice `run_cutover.py` fires `PUT /v1/account/routing/set` carrying `capability: chat.completions`, then pushes a player-made guild emblem tied to a live championship event. If it works, you get a concrete moderation queue entry printed:
+`run_cutover.py` first sends `PUT /v1/account/routing/set` with `capability: chat.completions`, then submits a player-generated guild emblem attached to a live championship event. A successful run prints the concrete moderation queue item:
 
 ```json
 {
@@ -23,15 +23,15 @@ In practice `run_cutover.py` fires `PUT /v1/account/routing/set` carrying `capab
 }
 ```
 
-The model might return `review` or `block` depending on the description; the part that is not up for debate is the queue rule, where a blocked asset in a live event turns into `critical`, any other non-allow verdict becomes `high`, and a mundane allowed asset remains `normal`.
+The model may choose `review` or `block` for different descriptions; the deterministic rule is in the queue: a blocked asset featured in a live event becomes `critical`, any other non-allow decision becomes `high`, and an ordinary allowed asset stays `normal`.
 
 ## The working boundary
 
-`src/infrai_gateway.py` holds the only two calls you should copy. Account setup is a explicit `PUT` with bearer auth, and inference goes through `AsyncOpenAI(base_url="https://api.infrai.cc/v1", ...)`. Both pull the credential from `INFRAI_API_KEY`, so the service has no per-vendor secret store that could drift out of sync.
+`src/infrai_gateway.py` contains the two calls worth copying. Account configuration is an explicit `PUT` with bearer authentication, and inference uses `AsyncOpenAI(base_url="https://api.infrai.cc/v1", ...)`. Both read the credential supplied through `INFRAI_API_KEY`; there is no vendor credential map in the service.
 
-`src/game_backend.py` keeps the game domain instead: typed player assets, optional live-event context, and the moderation queue decision. This split is what I care about for durability, because the model output is just advice at a boundary and the deterministic app code makes the priority call and emits a state transition that an operator can actually inspect later.
+`src/game_backend.py` owns the game concepts instead: typed player assets, optional live-event context, and the moderation queue decision. That separation matters for agent-style systems because model output remains advice at a boundary, while deterministic application code decides priority and produces the state transition that operators can inspect.
 
-One failure mode to name: on the control-plane call the response ordering bites you if you check HTTP status before parsing `{ok, data, error, metadata}`, because a business rejection ships its useful detail inside a 4xx envelope. The gateway hands up that typed error, the FastAPI layer keeps a client-facing 4xx, and 429s rely on `Retry-After` or exponential backoff.
+The one real gotcha is response ordering on the control-plane call: decode `{ok, data, error, metadata}` before considering the HTTP status, since a business rejection carries its useful error in a 4xx envelope. The gateway surfaces that typed error, the FastAPI layer preserves a client-facing 4xx, and 429 responses use `Retry-After` or exponential backoff.
 
 To expose the typed HTTP endpoint locally:
 
@@ -39,7 +39,7 @@ To expose the typed HTTP endpoint locally:
 uvicorn serve:app --reload
 ```
 
-Send `POST /assets/moderate` shaped like this:
+Send `POST /assets/moderate` with this shape:
 
 ```json
 {
@@ -59,21 +59,21 @@ Send `POST /assets/moderate` shaped like this:
 
 ## Migration from OpenRouter or LiteLLM
 
-Don't let the routing move break the app contract:
+Keep the application contract stable while moving the routing decision:
 
-1. Set `INFRAI_API_KEY` in the same secret store the game service already uses.
-2. Drop the old client builder for the official OpenAI client plus Infrai `base_url`, and keep moderation prompts behind `InfraiGateway`.
-3. Push the chat routing preference via `run_cutover.py`; an empty exclusion list gives you the full eligible vendor set back.
-4. Run the focused test, then fire representative avatar, emblem, and thumbnail requests through the service.
-5. Move game traffic to this endpoint and watch the moderation queue priorities that come out.
+1. Set `INFRAI_API_KEY` in the same secret store used by the game service.
+2. Replace the incumbent client construction with the official OpenAI client and Infrai `base_url`; keep moderation prompts behind `InfraiGateway`.
+3. Apply the chat routing preference with `run_cutover.py`. An empty exclusion list restores the full eligible vendor set.
+4. Run the focused test, then send representative avatar, emblem, and thumbnail requests through the service.
+5. Shift game traffic to this endpoint and watch the resulting moderation queue priorities.
 
-The fallback is a config matter, not client-side branching: `model="auto"` picks among eligible vendors once the account preference is applied. That avoids the consistency mess of scattered retry logic.
+The fallback policy is configuration, not client-side branching: `model="auto"` selects among eligible vendors after the account preference has been applied.
 
 ## Cutover and rollback card
 
-Before cutover, write down the current exclusion list, confirm the service gets `INFRAI_API_KEY`, run `pytest -q`, and sample all three asset kinds. During cutover, flip one routing preference and check that queue items still carry an asset ID, decision, and priority.
+Before cutover, record the current exclusion list, confirm the service receives `INFRAI_API_KEY`, run `pytest -q`, and sample all three asset kinds. During cutover, change one routing preference and verify queue items continue to carry an asset ID, decision, and priority.
 
-Rollback is two independent moves: you can restore the prior exclusion list with the same script, or just point traffic back to the old endpoint while keeping the domain request model. Since no moderation rule keys on a vendor name, the queue contract survives either direction without data migration.
+Rollback has two independent moves: restore the prior routing exclusion list with the same script, or direct traffic back to the incumbent endpoint while retaining the domain request model. No moderation rule depends on a vendor name, so the queue contract stays intact in either direction.
 
 ## Verify the business decision
 
@@ -81,7 +81,7 @@ Rollback is two independent moves: you can restore the prior exclusion list with
 pytest -q
 ```
 
-The focused input is a `level_thumbnail` flagged as featured in a live event while the classifier returns `block`; you should get a queue item with `decision="block"` and `priority="critical"`. The request-boundary test also asserts the routing method, exact path, and exact fields, because a silent path change is a classic drift failure.
+The focused input is a `level_thumbnail` that is featured in a live event while the classifier returns `block`; the expected result is a queue item with `decision="block"` and `priority="critical"`. The request-boundary test also checks the routing method, exact path, and exact fields.
 
 ## License
 
@@ -89,7 +89,7 @@ MIT
 
 ## Before this ships: Game Moderation Vendor Failover Failover Gaming Python M
 
-The snippet above is copy-paste simple, though I'd still question its durability under partial outages. Before you ship, a few **required** steps: The details below apply to Game Moderation Vendor Failover Failover Gaming Python M.
+The snippet above stays copy-paste simple. Before you ship, a few **required** steps: The details below apply to Game Moderation Vendor Failover Failover Gaming Python M.
 
 **Account & key**
 
